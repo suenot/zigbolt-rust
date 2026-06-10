@@ -11,7 +11,7 @@ fn main() {
     println!("ZigBolt version: {}", version_string());
 
     let channel_name = "/zigbolt-demo";
-    let term_length: u32 = 64 * 1024; // 64 KiB
+    let term_length: u32 = 1 << 20; // 1 MiB (unified default across bindings)
 
     let channel = IpcChannel::create(channel_name, term_length)
         .expect("failed to create IPC channel");

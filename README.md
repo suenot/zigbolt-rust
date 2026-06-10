@@ -29,11 +29,17 @@ cargo build
 ```
 
 By default the build script looks for `libzigbolt` in `../zigbolt/zig-out/lib/`.
-Override this with the `ZIGBOLT_LIB_DIR` environment variable:
+Override this with the `ZIGBOLT_LIB_PATH` environment variable (shared by all
+ZigBolt bindings; it may be the library file itself or the directory
+containing it):
 
 ```bash
-ZIGBOLT_LIB_DIR=/usr/local/lib cargo build
+ZIGBOLT_LIB_PATH=/usr/local/lib cargo build
 ```
+
+The build script also embeds an rpath to the resolved library directory, so
+binaries, examples and tests run without `LD_LIBRARY_PATH` /
+`DYLD_LIBRARY_PATH`.
 
 ## Usage
 
@@ -44,11 +50,11 @@ fn main() {
     println!("ZigBolt {}", version_string());
 
     // Publisher side
-    let pub_ch = IpcChannel::create("/my-channel", 64 * 1024).unwrap();
+    let pub_ch = IpcChannel::create("/my-channel", 1 << 20).unwrap();
     pub_ch.publish(b"hello", 1).unwrap();
 
     // Subscriber side (in another process)
-    let sub_ch = IpcChannel::open("/my-channel", 64 * 1024).unwrap();
+    let sub_ch = IpcChannel::open("/my-channel", 1 << 20).unwrap();
     sub_ch.poll(|data, msg_type_id| {
         println!("got {} bytes, type={}", data.len(), msg_type_id);
     }, 10);
@@ -67,7 +73,10 @@ cargo run --example subscriber
 
 ## Runtime
 
-Make sure `libzigbolt.{so,dylib}` is on your library search path at runtime:
+Binaries built by this crate carry an rpath to the library directory used at
+build time, so no extra setup is needed. If you relocate the library, either
+rebuild with `ZIGBOLT_LIB_PATH` pointing at the new location or fall back to
+the loader path:
 
 ```bash
 # Linux

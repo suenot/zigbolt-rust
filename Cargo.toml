@@ -1,10 +1,11 @@
 [package]
 name = "zigbolt"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Safe Rust FFI bindings for the ZigBolt ultra-low-latency HFT messaging library"
 license = "MIT"
 repository = "https://github.com/suenot/zigbolt-rust"
+links = "zigbolt"
 
 [dependencies]
 libc = "0.2"

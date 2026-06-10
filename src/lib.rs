@@ -6,9 +6,11 @@
 
 pub mod ffi;
 
+use std::any::Any;
 use std::cell::Cell;
 use std::ffi::CString;
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 
 // ---------------------------------------------------------------------------
 // Error types
@@ -51,9 +53,13 @@ pub struct Transport {
     handle: *mut libc::c_void,
 }
 
-// Safety: the ZigBolt transport handle is thread-safe by design.
+// Safety: a `Transport` owns its handle exclusively, so transferring the
+// whole value to another thread is sound.
+//
+// `Transport` is deliberately NOT `Sync`: the underlying ZigBolt buffers are
+// single-producer/single-consumer and are not designed for concurrent use
+// through a shared reference from multiple threads.
 unsafe impl Send for Transport {}
-unsafe impl Sync for Transport {}
 
 impl Transport {
     /// Create a new transport.
@@ -101,8 +107,15 @@ pub struct IpcChannel {
     handle: *mut libc::c_void,
 }
 
+// Safety: an `IpcChannel` owns its handle exclusively, so moving it to
+// another thread (and using it from one thread at a time) is sound.
+//
+// `IpcChannel` is deliberately NOT `Sync`: the core channel is a
+// single-producer/single-consumer ring buffer, so calling `publish`/`poll`
+// concurrently from two threads through a shared `&IpcChannel` would be a
+// data race. Without `Sync`, safe code cannot share `&IpcChannel` across
+// threads, which makes the `&self` methods sound.
 unsafe impl Send for IpcChannel {}
-unsafe impl Sync for IpcChannel {}
 
 impl IpcChannel {
     /// Create a new IPC channel (writer / publisher side).
@@ -156,14 +169,27 @@ impl IpcChannel {
         // We use a module-level thread-local to smuggle the closure pointer
         // into the extern "C" trampoline, since C callbacks cannot capture state.
         // Safety: handler_ptr is only used during the synchronous ffi::zigbolt_poll
-        // call below and cleared immediately after, so 'static is not actually required.
+        // call below and the previous value is restored immediately after, so
+        // 'static is not actually required.
         let handler_ptr: *mut dyn FnMut(&[u8], i32) =
             unsafe { std::mem::transmute(&mut handler as *mut dyn FnMut(&[u8], i32)) };
-        set_poll_handler(handler_ptr);
+
+        // Save the previous handler and restore it afterwards so a nested
+        // poll (poll called from inside a handler) does not clear the outer
+        // handler for the remainder of the outer poll batch.
+        let prev = POLL_HANDLER.with(|cell| cell.replace(Some(handler_ptr)));
 
         let count = unsafe { ffi::zigbolt_poll(self.handle, poll_trampoline, limit) };
 
-        clear_poll_handler();
+        POLL_HANDLER.with(|cell| cell.set(prev));
+
+        // If the user callback panicked, the trampoline caught it (a panic
+        // must not unwind across an `extern "C"` boundary — that is UB) and
+        // stashed the payload. Re-raise it now that the FFI call is over.
+        if let Some(payload) = POLL_PANIC.with(|cell| cell.take()) {
+            std::panic::resume_unwind(payload);
+        }
+
         count
     }
 
@@ -173,26 +199,44 @@ impl IpcChannel {
     }
 }
 
-// Module-level thread-local and trampoline for poll callbacks.
+// Module-level thread-locals and trampoline for poll callbacks.
 thread_local! {
     static POLL_HANDLER: Cell<Option<*mut dyn FnMut(&[u8], i32)>> = const { Cell::new(None) };
-}
-
-fn set_poll_handler(ptr: *mut dyn FnMut(&[u8], i32)) {
-    POLL_HANDLER.with(|cell| cell.set(Some(ptr)));
-}
-
-fn clear_poll_handler() {
-    POLL_HANDLER.with(|cell| cell.set(None));
+    // Panic payload captured inside the trampoline, re-raised by `poll`
+    // after the `zigbolt_poll` FFI call returns.
+    static POLL_PANIC: Cell<Option<Box<dyn Any + Send + 'static>>> = const { Cell::new(None) };
 }
 
 unsafe extern "C" fn poll_trampoline(data: *const u8, len: u32, msg_type_id: i32) {
-    POLL_HANDLER.with(|cell| {
-        if let Some(h) = cell.get() {
-            let slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
-            unsafe { (*h)(slice, msg_type_id) };
-        }
+    // If an earlier callback in this poll batch already panicked, swallow
+    // the remaining fragments; the panic is re-raised once poll returns.
+    let already_panicked = POLL_PANIC.with(|cell| {
+        let pending = cell.take();
+        let is_pending = pending.is_some();
+        cell.set(pending);
+        is_pending
     });
+    if already_panicked {
+        return;
+    }
+
+    let Some(h) = POLL_HANDLER.with(|cell| cell.get()) else {
+        return;
+    };
+
+    let slice: &[u8] = if data.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len as usize) }
+    };
+
+    // Never let a panic unwind across the `extern "C"` boundary (UB).
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+        (*h)(slice, msg_type_id);
+    }));
+    if let Err(payload) = result {
+        POLL_PANIC.with(|cell| cell.set(Some(payload)));
+    }
 }
 
 impl Drop for IpcChannel {
@@ -218,7 +262,7 @@ pub fn version() -> (u32, u32, u32) {
     }
 }
 
-/// Return the ZigBolt library version as a formatted string (e.g. `"0.1.0"`).
+/// Return the ZigBolt library version as a formatted string (e.g. `"0.2.1"`).
 pub fn version_string() -> String {
     let (major, minor, patch) = version();
     format!("{}.{}.{}", major, minor, patch)
